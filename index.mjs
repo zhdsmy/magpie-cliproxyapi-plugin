@@ -460,7 +460,8 @@ function createUsage({ request = (...args) => fetch(...args), now = () => Date.n
     const scope = managementScope(base, metadata);
     if (blocked.has(scope)) return { blocked: blocked.get(scope) };
     const modelRouting = metadata.modelRouting === "enabled";
-    const key = JSON.stringify([scope, selection, modelRouting]);
+    const passiveOnly = metadata.usageMode === "passive-only";
+    const key = JSON.stringify([scope, selection, modelRouting, passiveOnly]);
     let entry = cache.get(key);
     if (!entry) { entry = {}; cache.set(key, entry); }
     if (entry.pending) {
@@ -524,11 +525,17 @@ function createUsage({ request = (...args) => fetch(...args), now = () => Date.n
     // one in-flight request and one backoff. CPA's passive signals supply the windows when they
     // are recent; the reset inventory then needs a fresh read only every 30 minutes.
     const credentialReading = async (credential, adapter, apiCall) => {
+      const t = now();
+      const passive = adapter.passive?.(credential, t);
+      if (passiveOnly) {
+        if (passive) {
+          return { windows: passive.windows, ...(passive.plan ? { plan: passive.plan } : {}), fableExcluded: false };
+        }
+        throw new UsageError("No recent passive quota signals from CPA", { stale: false });
+      }
       const upstreamKey = JSON.stringify([scope, credential.auth_index]);
       let state = upstream.get(upstreamKey);
       if (!state) { state = { memo: {}, failures: 0, retryAt: 0 }; upstream.set(upstreamKey, state); }
-      const t = now();
-      const passive = adapter.passive?.(credential, t);
       const last = state.reading;
       const age = last ? t - state.readAt : Infinity;
       const inventoryAge = last ? t - (last.inventoryAt ?? state.readAt) : Infinity;
@@ -674,7 +681,7 @@ function createUsage({ request = (...args) => fetch(...args), now = () => Date.n
           if (reading.until) entry.value.until = reading.until;
         } else {
           const plan = poolPlan(readings.map(({ reading }, index) => {
-            const cached = upstream.get(JSON.stringify([scope, matches[index].auth_index]));
+            const cached = passiveOnly ? undefined : upstream.get(JSON.stringify([scope, matches[index].auth_index]));
             return { provider: matches[index].provider, plan: reading?.plan ?? cached?.reading?.plan ?? cached?.memo?.plan };
           }));
           if (plan) entry.value.plan = plan;
@@ -709,7 +716,7 @@ function createUsage({ request = (...args) => fetch(...args), now = () => Date.n
   // Shared per-account Fable entitlement check for provider.models: reuses the exact same cache,
   // single-flight reads, backoff and 15s budget, bounded by fableWaitMs and failing open on any uncertainty.
   usage.fableExcluded = async (auth, callerSignal) => {
-    if (callerSignal?.aborted) return false;
+    if (callerSignal?.aborted || auth?.metadata?.usageMode === "passive-only") return false;
     try {
       const budget = timeout(fableWaitMs);
       const waitSignal = callerSignal ? AbortSignal.any([callerSignal, budget]) : budget;
@@ -782,6 +789,89 @@ function applyReasoning(model, definition, configured) {
   return model;
 }
 
+const modelFilterMaxLength = 500;
+const connectionCheckTimeoutMs = 5_000;
+
+function validateModelFilter(value) {
+  if (typeof value !== "string") return;
+  if (value.length > modelFilterMaxLength) return "Model filter must be at most " + modelFilterMaxLength + " characters";
+  if (/[\x00-\x1f\x7f]/.test(value)) return "Model filter must not contain control characters";
+  if (!value.trim()) return;
+  for (const part of value.split(",")) {
+    const token = part.trim();
+    if (!token) continue;
+    if (token === "!") return "Exclusion rule after '!' must not be empty";
+  }
+}
+
+function parseModelFilter(raw) {
+  const include = [];
+  const exclude = [];
+  if (typeof raw !== "string" || !raw.trim()) return { include, exclude };
+  for (const part of raw.split(",")) {
+    const token = part.trim();
+    if (!token) continue;
+    if (token.startsWith("!")) {
+      const pattern = token.slice(1).trim().toLowerCase().replace(/\*+/g, "*");
+      if (pattern) exclude.push(pattern);
+    } else {
+      include.push(token.toLowerCase().replace(/\*+/g, "*"));
+    }
+  }
+  return { include, exclude };
+}
+
+function matchWildcard(text, pattern) {
+  let ti = 0, pi = 0, star = -1, match = 0;
+  while (ti < text.length) {
+    if (pi < pattern.length && pattern[pi] === "*") {
+      star = pi++;
+      match = ti;
+    } else if (pi < pattern.length && pattern[pi] === text[ti]) {
+      ti++;
+      pi++;
+    } else if (star !== -1) {
+      pi = star + 1;
+      ti = ++match;
+    } else {
+      return false;
+    }
+  }
+  while (pi < pattern.length && pattern[pi] === "*") pi++;
+  return pi === pattern.length;
+}
+
+function matchesModelFilter(id, filter) {
+  if (!filter || (!filter.include.length && !filter.exclude.length)) return true;
+  const lowered = id.toLowerCase();
+  if (filter.exclude.some(pattern => matchWildcard(lowered, pattern))) return false;
+  if (filter.include.length) return filter.include.some(pattern => matchWildcard(lowered, pattern));
+  return true;
+}
+
+async function checkBusinessConnection(baseURL, key) {
+  const signal = AbortSignal.timeout(connectionCheckTimeoutMs);
+  try {
+    const response = await within(fetch(baseURL + "/v1/models", {
+      method: "GET",
+      headers: { Authorization: "Bearer " + key },
+      signal,
+      redirect: "error",
+    }), signal);
+    try { await response.body?.cancel(); } catch {}
+    if (response.status >= 200 && response.status < 300) return;
+    if ([401, 403].includes(response.status)) {
+      return "Business API key rejected by CPA (HTTP " + response.status + ")";
+    }
+    return "CPA business endpoint returned HTTP " + response.status;
+  } catch (error) {
+    if (error?.name === "TimeoutError" || signal.reason?.name === "TimeoutError") {
+      return "Timed out connecting to CPA business endpoint";
+    }
+    return "Failed to connect to CPA business endpoint; check URL and network";
+  }
+}
+
 export default async function CLIProxyAPIPlugin() {
   const rejectedManagement = new Map();
   const usage = createUsage({ blocked: rejectedManagement });
@@ -807,6 +897,15 @@ export default async function CLIProxyAPIPlugin() {
           { type: "select", key: "modelRouting",
             message: "Model quota routing (enable only if no config API keys, openai-compatibility or plugins serve the same models)",
             options: [{ label: "Disabled (default)", value: "disabled" }, { label: "Enabled", value: "enabled" }] },
+          { type: "text", key: "modelFilter",
+            message: "Model filter (optional, comma-separated wildcards e.g. claude-*,!*-legacy)",
+            validate: validateModelFilter },
+          { type: "select", key: "usageMode",
+            message: "Quota query mode (passive only reads CPA signals without upstream calls)",
+            options: [{ label: "Auto (default)", value: "auto" }, { label: "Passive only", value: "passive-only" }] },
+          { type: "select", key: "checkConnection",
+            message: "Check business endpoint during sign-in (optional)",
+            options: [{ label: "Skip (default)", value: "skip" }, { label: "Check now", value: "check" }] },
         ],
         async authorize(inputs) {
           try {
@@ -821,6 +920,17 @@ export default async function CLIProxyAPIPlugin() {
               if (value) metadata[field] = value;
             }
             if (inputs?.modelRouting === "enabled") metadata.modelRouting = "enabled";
+            if (typeof inputs?.modelFilter === "string") {
+              const filterError = validateModelFilter(inputs.modelFilter);
+              if (filterError) return { type: "failed", error: filterError };
+              const modelFilter = inputs.modelFilter.trim();
+              if (modelFilter) metadata.modelFilter = modelFilter;
+            }
+            if (inputs?.usageMode === "passive-only") metadata.usageMode = "passive-only";
+            if (inputs?.checkConnection === "check") {
+              const checkError = await checkBusinessConnection(baseURL, key);
+              if (checkError) return { type: "failed", error: checkError };
+            }
             // Return the prompted key explicitly; API account labels use metadata.email.
             return { type: "success", key, metadata };
           } catch {
@@ -878,10 +988,13 @@ export default async function CLIProxyAPIPlugin() {
         const namedRows = lists[1].value ?? [];
         const names = new Map(namedRows.filter(row => typeof row?.id === "string")
           .map(row => [row.id, row.display_name]));
+        const parsedFilter = parseModelFilter(auth.metadata?.modelFilter);
+        const modelFilter = parsedFilter.include.length || parsedFilter.exclude.length ? parsedFilter : undefined;
         const models = {};
         for (const row of rows) {
           if (typeof row?.id !== "string" || !row.id.trim()) continue;
           if (row.id.startsWith("claude-fable-5-dd-")) continue;
+          if (modelFilter && !matchesModelFilter(row.id, modelFilter)) continue;
           const configured = provider?.models?.[row.id];
           const codex = row.owned_by === "openai" && !row.id.startsWith("claude-");
           const channel = codex ? codexDefinitions : definitions;

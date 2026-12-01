@@ -54,6 +54,7 @@ test("authorize is local, normalizes metadata and returns the business key separ
   assert.equal(method.type, "api");
   assert.deepEqual(method.prompts.map(({ key, type }) => [key, type]), [
     ["baseURL", "text"], ["businessKey", "password"], ["managementKey", "password"], ["managementURL", "text"], ["credential", "text"], ["modelRouting", "select"],
+    ["modelFilter", "text"], ["usageMode", "select"], ["checkConnection", "select"],
   ]);
   const unexpected = t.mock.method(globalThis, "fetch", () => { throw new Error("Unexpected network request"); });
   const result = await method.authorize({
