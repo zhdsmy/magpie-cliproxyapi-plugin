@@ -132,10 +132,21 @@ test("modelFilter supports include, exclude, exclusion precedence, case-insensit
   assert.deepEqual(await discover("*"), baseline);
   assert.deepEqual(await discover("claude-fable-*"), []);
 
-  // Repeated wildcards complete immediately without catastrophic backtracking.
-  const start = Date.now();
-  assert.deepEqual(await discover("*a".repeat(20) + "b"), []);
-  assert.ok(Date.now() - start < 500);
+  // Repeated wildcards against a backtracking-adversarial ID (C(80, 40) paths for naive
+  // regex/recursive matchers) complete deterministically without a wall-clock assertion.
+  const adversarial = "x" + "a".repeat(80);
+  const matching = "a".repeat(80) + "xa";
+  const { restore } = mockModels(t, [adversarial, matching]);
+  try {
+    assert.deepEqual(
+      Object.keys(await (await plugin()).provider.models({}, {
+        auth: auth({ modelFilter: "*a".repeat(40) + "x*a" }),
+      })),
+      [matching],
+    );
+  } finally {
+    restore();
+  }
 });
 
 test("modelFilter stacks with per-account Fable exclusion and does not alter quota windows", async t => {
