@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import plugin, { _internal } from "../index.mjs";
+import { createGate, nextTurn } from "./sync.mjs";
 
 const start = Date.parse("2026-11-14T08:00:00Z");
 const iso = ms => new Date(ms).toISOString();
@@ -94,10 +95,10 @@ test("Codex selects Responses and only its channel definitions, preserving IDs a
 
 test("Claude and Codex definitions run in parallel and fail independently", async t => {
   for (const failing of ["claude", "codex"]) {
-    let releases = [];
+    const gate = createGate(2);
     const mocked = t.mock.method(globalThis, "fetch", async url => {
       if (url.includes("model-definitions/")) {
-        await new Promise(resolve => { releases.push(resolve); });
+        await gate.wait();
         return url.endsWith(failing) ? new Response("bad", { status: 500 }) : Response.json({ models: [
           { id: "gpt-test", thinking: { levels: ["xhigh"] } }, { id: "claude-test", thinking: { levels: ["max"] } },
         ] });
@@ -105,9 +106,9 @@ test("Claude and Codex definitions run in parallel and fail independently", asyn
       return Response.json({ data: [{ id: "gpt-test", owned_by: "openai" }, { id: "claude-test", owned_by: "anthropic" }] });
     });
     const pending = (await plugin()).provider.models({}, { auth });
-    await new Promise(resolve => setImmediate(resolve));
-    assert.equal(releases.length, 2);
-    releases.forEach(resolve => resolve());
+    await gate.arrived;
+    assert.equal(gate.count, 2);
+    gate.release();
     const models = await pending;
     assert.equal(models[failing === "claude" ? "gpt-test" : "claude-test"].capabilities.reasoning, true);
     assert.equal(models[failing === "claude" ? "claude-test" : "gpt-test"].variants, undefined);
@@ -310,7 +311,7 @@ test("model membership management rejection stops the scope; concurrency stays a
   let running = 0, peak = 0;
   h.modelGate = async () => {
     running++; peak = Math.max(peak, running);
-    await new Promise(resolve => setImmediate(resolve));
+    await nextTurn();
     running--;
   };
   await h.get();

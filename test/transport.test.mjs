@@ -3,6 +3,7 @@ import { createServer } from "node:http";
 import { once } from "node:events";
 import test from "node:test";
 import plugin, { _internal } from "../index.mjs";
+import { createSignal } from "./sync.mjs";
 
 const bizKey = "test-biz-key-transport";
 const managementKey = "test-mgmt-key-LEAKCHECK";
@@ -128,13 +129,12 @@ test("real fetch rejects redirects without reaching the destination", async t =>
 });
 
 test("abort signal cancels an in-flight request", async t => {
-  let received;
-  const started = new Promise(resolve => { received = resolve; });
-  const base = await localServer(t, () => received());
+  const started = createSignal();
+  const base = await localServer(t, () => started.resolve());
   const loader = await (await plugin()).auth.loader(() => ({ ...auth(), metadata: { baseURL: base } }));
   const controller = new AbortController();
   const pending = loader.fetch(base + "/v1/messages", { signal: controller.signal });
-  await started;
+  await started.promise;
   controller.abort();
   await assert.rejects(pending, { name: "AbortError" });
 });

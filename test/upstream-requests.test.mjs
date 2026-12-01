@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { _internal } from "../index.mjs";
+import { createGate, nextTurn } from "./sync.mjs";
 
 const managementKey = "test-mgmt-key-LEAKCHECK";
 const baseURL = "https://cpa.example.invalid";
@@ -41,7 +42,7 @@ function harness({ usage = envelope({ ...windows(), cedar_ember: cedar() }), fil
     if (body?.url === profileURL) { h.profiles.push(body); return Response.json(h.profile); }
     calls.push({ url, body });
     if (url.endsWith("/credentials")) return Response.json({ files: typeof h.files === "function" ? h.files() : h.files });
-    if (h.gate) await h.gate;
+    if (h.gate) await (typeof h.gate === "function" ? h.gate() : h.gate);
     return Response.json(body.url === usageURL ? h.plain : h.usage);
   } });
   h.get = (credential) => h.read(() => ({ type: "api", key: "test-biz-key",
@@ -52,11 +53,12 @@ function harness({ usage = envelope({ ...windows(), cedar_ember: cedar() }), fil
 
 test("selections naming one credential share its upstream read, in flight and cached", async () => {
   const h = harness();
-  let release;
-  h.gate = new Promise(resolve => { release = resolve; });
+  const gate = createGate();
+  h.gate = () => gate.wait();
   const pending = [h.get(), h.get("one"), h.get("index-one")];
-  await new Promise(resolve => setTimeout(resolve, 10));
-  release();
+  await gate.arrived;
+  await nextTurn();
+  gate.release();
   for (const result of await Promise.all(pending)) assert.equal(result.windows[0].used, 25);
   assert.equal(h.inner().length, 1);
   assert.equal(h.calls.filter(call => call.url.endsWith("/credentials")).length, 1);

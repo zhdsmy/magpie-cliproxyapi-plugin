@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import plugin, { _internal } from "../index.mjs";
+import { createGate, createSignal, nextTurn, trackedJSONResponse } from "./sync.mjs";
 
 const managementKey = "test-mgmt-key-LEAKCHECK";
 const baseURL = "https://cpa.example.invalid";
@@ -308,17 +309,17 @@ test("management 401/403 during profile read trips the breaker; profile timeout 
   assert.equal(ok.plan, undefined);
 
   // 3) Concurrent selections for the same credential share one profile read.
-  let release;
-  const gate = new Promise(r => { release = r; });
+  const gate = createGate();
   const hConcurrent = harness({
     profiles: { "*": envelope(profile("claude_max", "default_claude_max_5x")) },
     onRequest: async (_url, init) => {
-      if (init.body && JSON.parse(init.body).url === profileURL) await gate;
+      if (init.body && JSON.parse(init.body).url === profileURL) await gate.wait();
     },
   });
   const pending = Promise.all([hConcurrent.get(), hConcurrent.get("one")]);
-  await new Promise(r => setTimeout(r, 10));
-  release();
+  await gate.arrived;
+  await nextTurn();
+  gate.release();
   const [r1, r2] = await pending;
   assert.equal(r1.plan, "Max");
   assert.equal(r2.plan, "Max");
@@ -458,17 +459,41 @@ test("passive signals preserve the text-only 'Not in plan' window and refresh ev
   assert.equal(await h.read.fableExcluded(auth), false);
 });
 
+const liveUsage = (extra = {}) => {
+  const now = Date.now();
+  return {
+    five_hour: { utilization: 5, resets_at: new Date(now + 3_600_000).toISOString() },
+    seven_day: { utilization: 4, resets_at: new Date(now + 7 * 86_400_000).toISOString() },
+    ...extra,
+  };
+};
+const liveLimits = (...scoped) => {
+  const now = Date.now();
+  const fiveReset = new Date(now + 3_600_000).toISOString();
+  const weekReset = new Date(now + 7 * 86_400_000).toISOString();
+  return { limits: [
+    { kind: "session", group: "session", percent: 5, resets_at: fiveReset, scope: null },
+    { kind: "weekly_all", group: "weekly", percent: 4, resets_at: weekReset, scope: null },
+    ...scoped.map(([name, percent, resets_at = weekReset, id = null]) => ({
+      kind: "weekly_scoped", group: "weekly", percent, resets_at,
+      scope: { model: { id, display_name: name }, surface: null },
+    })),
+  ] };
+};
+const activeDiscoveryMocks = new WeakMap();
+
 function mockDiscoveryFetch(t, {
   modelIDs = ["claude-sonnet-4-6", "claude-fable-5", "claude-fable-5-20261101[1m]", "claude-fable-5-dd-cloaked"],
   files = [row("one")],
-  usages = { "*": envelope(usage(limits())) },
+  usages = { "*": envelope(liveUsage(liveLimits())) },
   profiles = { "*": envelope(profile("claude_pro", "default_claude_ai")) },
   onFetch,
 } = {}) {
   const calls = [];
   const pick = (table, index, fallback) => typeof table === "function" ? table(index)
     : table?.[index] ?? table?.["*"] ?? fallback;
-  t.mock.method(globalThis, "fetch", async (input, init) => {
+  activeDiscoveryMocks.get(t)?.mock.restore();
+  const mock = t.mock.method(globalThis, "fetch", async (input, init) => {
     const url = String(input);
     const body = init?.body ? JSON.parse(init.body) : undefined;
     calls.push({ url, init, body });
@@ -484,10 +509,11 @@ function mockDiscoveryFetch(t, {
     if (url.endsWith("/credentials")) return Response.json({ files: typeof files === "function" ? files() : files });
     if (url.endsWith("/requests/api-call")) {
       if (body.url === profileURL) return Response.json(pick(profiles, body.auth_index, envelope({}, 404)));
-      return Response.json(pick(usages, body.auth_index, envelope(usage())));
+      return Response.json(pick(usages, body.auth_index, envelope(liveUsage())));
     }
     throw new Error("Unexpected fetch: " + url);
   });
+  activeDiscoveryMocks.set(t, mock);
   return { calls };
 }
 
@@ -543,10 +569,10 @@ test("provider.models removes Fable models only for confirmed Pro without Fable 
 
   // 4) Max (5x / Ultra 20x) and Pro WITH Fable keep all Fable models.
   for (const [label, usages, profiles] of [
-    ["Max without Fable limit", { "*": envelope(usage(limits())) }, { "*": envelope(profile("claude_max", "default_claude_max_5x")) }],
-    ["Max with Fable limit", { "*": envelope(usage(limits(["Fable", 3]))) }, { "*": envelope(profile("claude_max", "default_claude_max_5x")) }],
-    ["Ultra 20x", { "*": envelope(usage(limits(["Fable", 1]))) }, { "*": envelope(profile("claude_max", "default_claude_max_20x")) }],
-    ["Pro with Fable limit", { "*": envelope(usage(limits(["Fable", 5]))) }, { "*": envelope(profile("claude_pro", "default_claude_ai")) }],
+    ["Max without Fable limit", { "*": envelope(liveUsage(liveLimits())) }, { "*": envelope(profile("claude_max", "default_claude_max_5x")) }],
+    ["Max with Fable limit", { "*": envelope(liveUsage(liveLimits(["Fable", 3]))) }, { "*": envelope(profile("claude_max", "default_claude_max_5x")) }],
+    ["Ultra 20x", { "*": envelope(liveUsage(liveLimits(["Fable", 1]))) }, { "*": envelope(profile("claude_max", "default_claude_max_20x")) }],
+    ["Pro with Fable limit", { "*": envelope(liveUsage(liveLimits(["Fable", 5]))) }, { "*": envelope(profile("claude_pro", "default_claude_ai")) }],
   ]) {
     mockDiscoveryFetch(t, { usages, profiles });
     const instance = await plugin();
@@ -556,23 +582,35 @@ test("provider.models removes Fable models only for confirmed Pro without Fable 
 
   // 5) Concurrent provider.models and auth.usage share a single in-flight read.
   {
-    let release;
-    const gate = new Promise(resolve => { release = resolve; });
+    const gate = createGate();
+    const fableEntered = createSignal();
+    const usageEntered = createSignal();
     const { calls } = mockDiscoveryFetch(t, {
       onFetch: async (url, _init, body) => {
-        if (url.endsWith("/requests/api-call") && body.url.includes("/oauth/usage")) await gate;
+        if (url.endsWith("/requests/api-call") && body.url.includes("/oauth/usage")) await gate.wait();
       },
     });
     const instance = await plugin();
-    const modelsPromise = instance.provider.models({}, { auth: auth() });
-    const usagePromise = instance.auth.usage(() => auth());
-    await new Promise(resolve => setTimeout(resolve, 20));
-    release();
-    const [models, quota] = await Promise.all([modelsPromise, usagePromise]);
-    assert.deepEqual(Object.keys(models), ["claude-sonnet-4-6"]);
-    assert.equal(quota.plan, "Pro");
-    assert.equal(calls.filter(c => c.url.endsWith("/credentials")).length, 1);
-    assert.equal(calls.filter(c => c.url.endsWith("/requests/api-call")).length, 2, "one usage + one profile shared");
+    const origFableExcluded = instance.auth.usage.fableExcluded;
+    const fableSpy = t.mock.method(instance.auth.usage, "fableExcluded", (...args) => {
+      fableEntered.resolve();
+      return origFableExcluded(...args);
+    });
+    try {
+      const modelsPromise = instance.provider.models({}, { auth: auth() });
+      const usagePromise = instance.auth.usage(() => { usageEntered.resolve(); return auth(); });
+      await Promise.all([gate.arrived, fableEntered.promise, usageEntered.promise]);
+      await nextTurn();
+      gate.release();
+      const [models, quota] = await Promise.all([modelsPromise, usagePromise]);
+      assert.deepEqual(Object.keys(models), ["claude-sonnet-4-6"]);
+      assert.equal(quota.plan, "Pro");
+      assert.equal(calls.filter(c => c.url.endsWith("/credentials")).length, 1);
+      assert.equal(calls.filter(c => c.url.endsWith("/requests/api-call")).length, 2, "one usage + one profile shared");
+    } finally {
+      gate.release();
+      fableSpy.mock.restore();
+    }
   }
 
   // 6) No Fable model in /v1/models skips usage/profile reads entirely.
@@ -601,13 +639,13 @@ test("provider.models fails open (keeps Fable models) on every unconfirmed, mixe
 
   // 2) Unknown plan / profile refused / missing limits / malformed Fable entry on Pro -> fail-open.
   const unconfirmedCases = [
-    ["profile 403", { "*": envelope(usage(limits())) }, { "*": envelope({}, 403) }],
-    ["profile 429", { "*": envelope(usage(limits())) }, { "*": envelope({}, 429) }],
-    ["unknown org type", { "*": envelope(usage(limits())) }, { "*": envelope(profile("claude_free", "x")) }],
-    ["missing limits", { "*": envelope(usage()) }, { "*": envelope(profile("claude_pro", "default_claude_ai")) }],
-    ["empty limits", { "*": envelope(usage({ limits: [] })) }, { "*": envelope(profile("claude_pro", "default_claude_ai")) }],
-    ["malformed Fable limit", { "*": envelope(usage(limits(["Fable", null]))) }, { "*": envelope(profile("claude_pro", "default_claude_ai")) }],
-    ["Fable by model.id only", { "*": envelope(usage(limits(["Other", 5, "2026-11-10T00:00:00Z", "claude-fable-5"]))) }, { "*": envelope(profile("claude_pro", "default_claude_ai")) }],
+    ["profile 403", { "*": envelope(liveUsage(liveLimits())) }, { "*": envelope({}, 403) }],
+    ["profile 429", { "*": envelope(liveUsage(liveLimits())) }, { "*": envelope({}, 429) }],
+    ["unknown org type", { "*": envelope(liveUsage(liveLimits())) }, { "*": envelope(profile("claude_free", "x")) }],
+    ["missing limits", { "*": envelope(liveUsage()) }, { "*": envelope(profile("claude_pro", "default_claude_ai")) }],
+    ["empty limits", { "*": envelope(liveUsage({ limits: [] })) }, { "*": envelope(profile("claude_pro", "default_claude_ai")) }],
+    ["malformed Fable limit", { "*": envelope(liveUsage(liveLimits(["Fable", null]))) }, { "*": envelope(profile("claude_pro", "default_claude_ai")) }],
+    ["Fable by model.id only", { "*": envelope(liveUsage(liveLimits(["Other", 5, undefined, "claude-fable-5"]))) }, { "*": envelope(profile("claude_pro", "default_claude_ai")) }],
     ["upstream usage 500", { "*": envelope({}, 500) }, { "*": envelope(profile("claude_pro", "default_claude_ai")) }],
   ];
   for (const [label, usages, profiles] of unconfirmedCases) {
@@ -620,18 +658,18 @@ test("provider.models fails open (keeps Fable models) on every unconfirmed, mixe
   // 3) Mixed credentials, partial failure, unsupported sibling, and explicit selection in a multi-credential CPA -> fail-open.
   const mixedCases = [
     ["pool Pro + Max", [row("pro"), row("max")], "",
-      { pro: envelope(usage(limits())), max: envelope(usage(limits(["Fable", 2]))) },
+      { pro: envelope(liveUsage(liveLimits())), max: envelope(liveUsage(liveLimits(["Fable", 2]))) },
       { pro: envelope(profile("claude_pro", "default_claude_ai")), max: envelope(profile("claude_max", "default_claude_max_5x")) }],
     ["pool Pro + Codex", [row("pro"), { provider: "codex", disabled: false, auth_index: "cx", name: "cx" }], "",
-      { pro: envelope(usage(limits())), cx: envelope({ plan_type: "plus", rate_limit: { primary_window: { used_percent: 10, limit_window_seconds: 18000, reset_at: start / 1000 + 3600 } } }) },
+      { pro: envelope(liveUsage(liveLimits())), cx: envelope({ plan_type: "plus", rate_limit: { primary_window: { used_percent: 10, limit_window_seconds: 18000, reset_at: Math.floor(Date.now() / 1000) + 3600 } } }) },
       { pro: envelope(profile("claude_pro", "default_claude_ai")) }],
     ["pool Pro + unsupported", [row("pro"), { provider: "gemini", disabled: false, auth_index: "gm", name: "gm" }], "",
-      { pro: envelope(usage(limits())) }, { pro: envelope(profile("claude_pro", "default_claude_ai")) }],
+      { pro: envelope(liveUsage(liveLimits())) }, { pro: envelope(profile("claude_pro", "default_claude_ai")) }],
     ["pool Pro + failing Pro", [row("pro1"), row("pro2")], "",
-      { pro1: envelope(usage(limits())), pro2: envelope({}, 500) },
+      { pro1: envelope(liveUsage(liveLimits())), pro2: envelope({}, 500) },
       { "*": envelope(profile("claude_pro", "default_claude_ai")) }],
     ["explicit Pro inside mixed pool", [row("pro"), row("max")], "pro",
-      { pro: envelope(usage(limits())), max: envelope(usage(limits(["Fable", 2]))) },
+      { pro: envelope(liveUsage(liveLimits())), max: envelope(liveUsage(liveLimits(["Fable", 2]))) },
       { pro: envelope(profile("claude_pro", "default_claude_ai")), max: envelope(profile("claude_max", "default_claude_max_5x")) }],
   ];
   for (const [label, files, credential, usages, profiles] of mixedCases) {
@@ -660,48 +698,67 @@ test("provider.models fails open (keeps Fable models) on every unconfirmed, mixe
   {
     const realTimeout = AbortSignal.timeout.bind(AbortSignal);
     const timeoutArgs = [];
-    t.mock.method(AbortSignal, "timeout", ms => {
+    const fableTimeout = new AbortController();
+    let intercepted = false;
+    const timeoutMock = t.mock.method(AbortSignal, "timeout", ms => {
       timeoutArgs.push(ms);
-      return realTimeout(ms === 5_000 ? 25 : ms);
+      if (ms === 5_000 && !intercepted) {
+        intercepted = true;
+        return fableTimeout.signal;
+      }
+      return realTimeout(ms);
     });
-    let release;
+    const gate = createGate();
+    const profileRead = createSignal();
     let apiCalled = false;
-    const gate = new Promise(resolve => { release = resolve; });
-    mockDiscoveryFetch(t, {
-      onFetch: async url => {
-        if (url.endsWith("/requests/api-call")) { apiCalled = true; await gate; }
+    const { calls } = mockDiscoveryFetch(t, {
+      onFetch: async (url, _init, body) => {
+        if (url.endsWith("/requests/api-call") && body.url.includes("/oauth/usage")) {
+          apiCalled = true;
+          fableTimeout.abort(new DOMException("Timed out", "TimeoutError"));
+          await gate.wait();
+        }
+        if (url.endsWith("/requests/api-call") && body.url === profileURL) {
+          return trackedJSONResponse(envelope(profile("claude_pro", "default_claude_ai")), profileRead.resolve);
+        }
       },
     });
     const instance = await plugin();
-    const alive = setTimeout(() => {}, 1000);
     try {
       const models = await instance.provider.models({}, { auth: auth() });
       assert.deepEqual(Object.keys(models), allExpected, "timed-out usage check must fail open");
       assert.equal(apiCalled, true, "usage check must actually run before timing out");
       assert.ok(timeoutArgs.includes(5_000), "models() must cap Fable wait at 5000ms");
       // Once the shared in-flight read completes in the background, the next models() sees the warm cache.
-      release();
-      await new Promise(resolve => setTimeout(resolve, 25));
+      gate.release();
+      await profileRead.promise;
+      await nextTurn();
       const next = await instance.provider.models({}, { auth: auth() });
       assert.deepEqual(Object.keys(next), ["claude-sonnet-4-6"]);
+      assert.equal(calls.filter(c => c.url.endsWith("/credentials")).length, 1);
+      assert.equal(calls.filter(c => c.url.endsWith("/requests/api-call")).length, 2);
     } finally {
-      release();
-      clearTimeout(alive);
+      gate.release();
+      if (apiCalled) await profileRead.promise.then(nextTurn);
+      timeoutMock.mock.restore();
     }
   }
 
   // 6) Aborted caller signal during Fable check fails open instead of failing discovery.
   {
     const controller = new AbortController();
-    let release;
+    const gate = createGate();
+    const profileRead = createSignal();
     let apiCalled = false;
-    const gate = new Promise(resolve => { release = resolve; });
     mockDiscoveryFetch(t, {
-      onFetch: async url => {
-        if (url.endsWith("/requests/api-call")) {
+      onFetch: async (url, _init, body) => {
+        if (url.endsWith("/requests/api-call") && body.url.includes("/oauth/usage")) {
           apiCalled = true;
           controller.abort(new DOMException("cancelled", "AbortError"));
-          await gate;
+          await gate.wait();
+        }
+        if (url.endsWith("/requests/api-call") && body.url === profileURL) {
+          return trackedJSONResponse(envelope(profile("claude_pro", "default_claude_ai")), profileRead.resolve);
         }
       },
     });
@@ -711,7 +768,8 @@ test("provider.models fails open (keeps Fable models) on every unconfirmed, mixe
       assert.deepEqual(Object.keys(models), allExpected);
       assert.equal(apiCalled, true);
     } finally {
-      release();
+      gate.release();
+      if (apiCalled) await profileRead.promise.then(nextTurn);
     }
   }
 });

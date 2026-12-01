@@ -100,9 +100,16 @@ test("an upstream 400/403 on the opt-in query falls back once to the plain usage
 });
 
 test("magpie host contract: resets survive the plugin hook unchanged", async t => {
+  const now = Date.now();
+  const iso = ms => new Date(ms).toISOString();
+  const liveWindows = {
+    five_hour: { utilization: 25, resets_at: iso(now + 3_600_000) },
+    seven_day: { utilization: 50, resets_at: iso(now + 7 * 86_400_000) },
+  };
+  const liveGrant = grant({ starts_at: iso(now - 86_400_000), ends_at: iso(now + 7 * 86_400_000) });
   t.mock.method(globalThis, "fetch", async (input, init) => {
     if (String(input).endsWith("/credentials")) return Response.json({ files: [row] });
-    return Response.json(envelope({ ...windows(), cedar_ember: block() }));
+    return Response.json(envelope({ ...liveWindows, cedar_ember: block([liveGrant]) }));
   });
   const usage = await (await plugin()).auth.usage(() => ({ type: "api", key: "k", metadata: { baseURL, managementKey } }));
   assert.equal(usage.resets.count, 2);

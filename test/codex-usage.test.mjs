@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { _internal } from "../index.mjs";
+import { createGate, createQueue } from "./sync.mjs";
 
 const now = Date.parse("2026-11-14T08:00:00Z");
 const codex = { provider: "codex", disabled: false, auth_index: "0123456789abcdef",
@@ -163,19 +164,21 @@ test("a failed credential is a text aside row; all failed credentials return an 
 
 test("credential reads use the scope limit of two and share the 15-second signal", async () => {
   let running = 0, peak = 0;
-  const pending = [];
+  const started = new Set();
+  const queue = createQueue();
   const files = Array.from({ length: 5 }, (_, i) => ({ ...codex, auth_index: String(i).padStart(16, "0") }));
-  const h = harness(files, data(), () => new Promise(resolve => {
+  const h = harness(files, data(), async body => {
+    started.add(body.auth_index);
     running++; peak = Math.max(peak, running);
-    pending.push(() => { running--; resolve(response(data())); });
-  }));
+    try { return await queue.enqueue(response(data())); }
+    finally { running--; }
+  });
   const reading = h.get();
-  const turn = () => new Promise(resolve => setImmediate(resolve));
-  await turn();
-  assert.equal(pending.length, 2);
-  while (pending.length) {
-    pending.shift()();
-    await turn();
+  await queue.waitForLength(2);
+  assert.equal(queue.length, 2);
+  for (let released = 0; released < files.length * 2; released++) {
+    await queue.waitForLength(started.size < files.length ? 2 : 1);
+    queue.releaseNext();
   }
   assert.equal((await reading).windows.length, 10);
   assert.equal(peak, 2);
@@ -204,9 +207,10 @@ test("all credential reads stop at the common budget even if a transport ignores
   const controller = new AbortController();
   const files = Array.from({ length: 5 }, (_, i) => ({ ...codex, auth_index: String(i).padStart(16, "0") }));
   let budget;
-  const h = harness(files, data(), () => new Promise(() => {}), ms => { budget = ms; return controller.signal; });
+  const gate = createGate(2);
+  const h = harness(files, data(), () => gate.wait(), ms => { budget = ms; return controller.signal; });
   const pending = h.get();
-  await new Promise(resolve => setImmediate(resolve));
+  await gate.arrived;
   controller.abort(new Error("budget expired"));
   const result = await pending;
   assert.ok(result.error);
@@ -217,17 +221,22 @@ test("all credential reads stop at the common budget even if a transport ignores
 
 test("the two-read limit also covers different selections refreshed together", async () => {
   let running = 0, peak = 0;
-  const pending = [];
+  const started = new Set();
+  const queue = createQueue();
   const files = Array.from({ length: 4 }, (_, i) => ({ ...codex, auth_index: String(i).padStart(16, "0") }));
-  const h = harness(files, data(), () => new Promise(resolve => {
+  const h = harness(files, data(), async body => {
+    started.add(body.auth_index);
     running++; peak = Math.max(peak, running);
-    pending.push(() => { running--; resolve(response(data())); });
-  }));
+    try { return await queue.enqueue(response(data())); }
+    finally { running--; }
+  });
   const results = Promise.all(files.map(file => h.get(file.auth_index)));
-  const turn = () => new Promise(resolve => setImmediate(resolve));
-  await turn();
-  assert.equal(pending.length, 2);
-  while (pending.length) { pending.shift()(); await turn(); }
+  await queue.waitForLength(2);
+  assert.equal(queue.length, 2);
+  for (let released = 0; released < files.length * 2; released++) {
+    await queue.waitForLength(started.size < files.length ? 2 : 1);
+    queue.releaseNext();
+  }
   assert.ok((await results).every(result => result.windows.length === 2));
   assert.equal(peak, 2);
   assert.equal(h.calls.length, 9, "all selections share one credential list and each reads its inventory once");

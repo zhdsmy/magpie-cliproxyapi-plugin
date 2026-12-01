@@ -3,6 +3,7 @@ import test from "node:test";
 import { createServer } from "node:http";
 import { once } from "node:events";
 import plugin, { _internal } from "../index.mjs";
+import { createGate, createSignal, nextTurn } from "./sync.mjs";
 
 const managementKey = "test-mgmt-key-LEAKCHECK";
 const businessKey = "test-biz-key-usage";
@@ -228,17 +229,15 @@ test("oversized credentials and api-call streams are cancelled at their own limi
 });
 
 test("five concurrent calls share exactly one credentials plus api-call pair", async () => {
-  let release, started;
-  const gate = new Promise(resolve => { release = resolve; });
-  const ready = new Promise(resolve => { started = resolve; });
+  const gate = createGate();
   const h = harness({ request: async url => {
-    if (url.endsWith("/credentials")) { started(); await gate; return Response.json({ files: [row] }); }
+    if (url.endsWith("/credentials")) { await gate.wait(); return Response.json({ files: [row] }); }
     return Response.json(envelope());
   } });
   const pending = Array.from({ length: 5 }, () => h.get());
-  await ready;
+  await gate.arrived;
   assert.equal(h.calls.length, 1);
-  release();
+  gate.release();
   const results = await Promise.all(pending);
   assert.ok(results.every(result => result.windows[0].used === 25 && result.signIn === "kept"));
   assert.equal(h.calls.length, 2);
@@ -344,16 +343,15 @@ test("one shared 15s deadline bounds both stages even if the request ignores can
 
 test("single-flight waiters return within the shared request budget", async () => {
   const controllers = [];
-  let started;
-  const ready = new Promise(resolve => { started = resolve; });
+  const ready = createSignal();
   const h = harness({ timeout: ms => {
     assert.equal(ms, 15000);
     const controller = new AbortController(); controllers.push(controller); return controller.signal;
-  }, request: () => { started(); return new Promise(() => {}); } });
+  }, request: () => { ready.resolve(); return new Promise(() => {}); } });
   const first = h.get();
-  await ready;
+  await ready.promise;
   const others = Array.from({ length: 4 }, () => h.get());
-  await Promise.resolve(); await Promise.resolve();
+  await nextTurn();
   controllers[0].abort(new DOMException("timed out", "TimeoutError"));
   for (const result of await Promise.all([first, ...others])) assertError(result);
   assert.equal(h.calls.length, 1);
@@ -377,7 +375,12 @@ test("real management redirects are rejected without sending the key to their ta
     res.writeHead(302, { Location: "http://127.0.0.1:" + target.address().port + "/leak" }); res.end();
   });
   source.listen(0, "127.0.0.1"); await once(source, "listening");
-  t.after(() => { for (const server of [source, target]) { server.closeAllConnections(); server.close(); } });
+  t.after(async () => {
+    for (const server of [source, target]) {
+      server.closeAllConnections();
+      await new Promise(resolve => server.close(resolve));
+    }
+  });
   const read = _internal.createUsage();
   assertError(await read(() => account({ managementURL: "http://127.0.0.1:" + source.address().port })));
   assert.equal(targetRequests, 0);
