@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import plugin, { _internal } from "../index.mjs";
+import plugin, { _internal } from "../index.ts";
 
 const baseURL = "https://cpa.example.invalid";
 const bizKey = "test-biz-key-passive-LEAKCHECK";

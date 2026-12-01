@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import plugin, { _internal } from "../index.mjs";
+import plugin, { _internal } from "../index.ts";
 import { createGate, nextTurn } from "./sync.mjs";
 
 const start = Date.parse("2026-11-14T08:00:00Z");

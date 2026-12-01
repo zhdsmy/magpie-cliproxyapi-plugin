@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { createServer } from "node:http";
 import { once } from "node:events";
-import plugin, { _internal } from "../index.mjs";
+import plugin, { _internal } from "../index.ts";
 import { createGate, createSignal, nextTurn } from "./sync.mjs";
 
 const managementKey = "test-mgmt-key-LEAKCHECK";

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { _internal } from "../index.mjs";
+import { _internal } from "../index.ts";
 import { createGate, nextTurn } from "./sync.mjs";
 
 const managementKey = "test-mgmt-key-LEAKCHECK";

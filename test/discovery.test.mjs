@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import plugin from "../index.mjs";
+import plugin from "../index.ts";
 
 const auth = { type: "api", key: "test-biz-key-discovery", metadata: {
   baseURL: "https://cpa.example.invalid",

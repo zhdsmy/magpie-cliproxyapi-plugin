@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { _internal } from "../index.mjs";
+import { _internal } from "../index.ts";
 import { createGate, createQueue } from "./sync.mjs";
 
 const now = Date.parse("2026-11-14T08:00:00Z");

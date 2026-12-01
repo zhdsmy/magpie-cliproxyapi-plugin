@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import plugin from "../index.mjs";
+import plugin from "../index.ts";
 
 const baseURL = "https://cpa.example.invalid";
 const bizKey = "test-biz-key-filter-LEAKCHECK";
