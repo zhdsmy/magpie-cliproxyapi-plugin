@@ -184,6 +184,6 @@ PR 请遵守以下约定：
 npm test
 ```
 
-测试使用虚构 key 和本机 mock，不需要真实账号。官方宿主联调另有隔离证据，不能代替真实 CPA 验收。
+测试使用虚构 key 和本机 mock，不需要真实账号。也可以用 `npm run test:bun` 在 Bun 下运行，或用 `npm run test:clock` / `npm run test:bun:clock` 在时钟向后平移 400 天（可通过 `CLOCK_SHIFT_DAYS` 覆盖）下验证日期稳定性。官方宿主联调另有隔离证据，不能代替真实 CPA 验收。
 
 参考了 MIT 项目 [sub2api-magpie-plugin](https://github.com/FischelChern/sub2api-magpie-plugin) 的 Magpie 接入方式；本项目运行时代码独立实现，未复制其代码段。MIT 许可证见 [LICENSE](LICENSE)。

@@ -181,6 +181,6 @@ An unspecified selection reads all enabled supported credentials. A new adapter 
 npm test
 ```
 
-Tests use fictional keys and local mocks; no real account is required. Isolated official-host integration is separate evidence and does not replace real CPA acceptance.
+Tests use fictional keys and local mocks; no real account is required. You can also run the suite under Bun with `npm run test:bun`, or verify date stability with the clock shifted forward 400 days (overrideable via `CLOCK_SHIFT_DAYS`) via `npm run test:clock` or `npm run test:bun:clock`. Isolated official-host integration is separate evidence and does not replace real CPA acceptance.
 
 The MIT project [sub2api-magpie-plugin](https://github.com/FischelChern/sub2api-magpie-plugin) informed the Magpie integration approach. This plugin's runtime was implemented independently without copying its code. See [LICENSE](LICENSE) for the MIT license.
