@@ -171,7 +171,7 @@ PR 请遵守以下约定：
 
 为其他供应商新增额度适配器：
 
-1. 在 `index.mjs` 的 `usageAdapters` 新增一项，键与 CPA `/credentials` 返回的 `files[].provider` 完全一致。
+1. 在 `src/usage.ts` 的 `usageAdapters` 新增一项，键与 CPA `/credentials` 返回的 `files[].provider` 完全一致。
 2. 实现 `read(apiCall, credential, { now, memo })`。`memo` 是按凭据保留的对象，可记住上游的长期状态。每次 `apiCall({ method, url, header })` 经 CPA 管理 api-call 发送一个内层请求；上游凭据用 `$TOKEN$` 占位，由 CPA 替换。公共流程添加 `auth_index`，内层状态非 200 时抛错。
 3. 按 Magpie usage 格式返回 `{ windows, resets?, plan?, until? }`，例如 `{ name: "5 hours", used: 25, span: 18000, resetsAt: "2026-11-04T00:00:00.000Z" }`；`used` 是已用百分比，`span` 单位为秒。没有有效读数时抛错。可选实现 `passive(credential, now)`：从 CPA 已返回的凭据数据得出 `{ windows, observedAt }`，不发上游请求；无可靠数据时返回 `undefined`；不需要重置卡清单的适配器可返回 `inventory: false`，让完整被动信号跳过主动读取。
 4. 管理鉴权、15 秒预算、响应大小限制、封禁停试、按凭据共享的缓存、单飞、退避和多凭据 `aside` 标签由公共流程自动处理。
@@ -180,10 +180,16 @@ PR 请遵守以下约定：
 
 ## 开发与致谢
 
+源码为 TypeScript（入口 `index.ts`，模块位于 `src/`），仅使用可擦除语法且无构建步骤：Magpie 宿主直接用 Bun 运行，本地测试可直接用 Node ≥ 22.18（原生类型擦除）或 Bun 运行，无需安装依赖。
+
 ```sh
-npm test
+npm test                  # Node >= 22.18 运行全部测试
+npm run test:bun          # Bun 运行全部测试
+npm run test:clock        # Node 时钟平移 +400 天回归（可用 CLOCK_SHIFT_DAYS 覆盖）
+npm run test:bun:clock    # Bun 时钟平移 +400 天回归
+npm ci && npm run typecheck  # 仅类型检查需要安装开发依赖（typescript / @types/node）
 ```
 
-测试使用虚构 key 和本机 mock，不需要真实账号。也可以用 `npm run test:bun` 在 Bun 下运行，或用 `npm run test:clock` / `npm run test:bun:clock` 在时钟向后平移 400 天（可通过 `CLOCK_SHIFT_DAYS` 覆盖）下验证日期稳定性。官方宿主联调另有隔离证据，不能代替真实 CPA 验收。
+测试使用虚构 key 和本机 mock，不需要真实账号；运行时依赖始终为 0。官方宿主联调另有隔离证据，不能代替真实 CPA 验收。
 
 参考了 MIT 项目 [sub2api-magpie-plugin](https://github.com/FischelChern/sub2api-magpie-plugin) 的 Magpie 接入方式；本项目运行时代码独立实现，未复制其代码段。MIT 许可证见 [LICENSE](LICENSE)。

@@ -16,7 +16,8 @@
     "test": "node --test test/*.test.mjs",
     "test:bun": "bun test test/",
     "test:clock": "CLOCK_SHIFT_DEFAULT_DAYS=400 node --import ./test/clock-shift.mjs --test test/*.test.mjs",
-    "test:bun:clock": "CLOCK_SHIFT_DEFAULT_DAYS=400 bun test --preload ./test/clock-shift.mjs test/"
+    "test:bun:clock": "CLOCK_SHIFT_DEFAULT_DAYS=400 bun test --preload ./test/clock-shift.mjs test/",
+    "typecheck": "tsc --noEmit"
   },
   "keywords": [
     "magpie-plugin",
@@ -25,7 +26,7 @@
   ],
   "license": "MIT",
   "engines": {
-    "node": ">=20"
+    "node": ">=22.18"
   },
   "private": true,
   "repository": {

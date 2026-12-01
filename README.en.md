@@ -168,7 +168,7 @@ Pull requests should keep the plugin's rules:
 
 To add a quota adapter for another provider:
 
-1. Add an entry to `usageAdapters` in `index.mjs`, keyed by the exact `files[].provider` value from CPA `/credentials`.
+1. Add an entry to `usageAdapters` in `src/usage.ts`, keyed by the exact `files[].provider` value from CPA `/credentials`.
 2. Implement `read(apiCall, credential, { now, memo })`. `memo` is an object kept per credential for long-lived upstream state. Each `apiCall({ method, url, header })` sends one inner request through CPA's management api-call; use `$TOKEN$` for the upstream credential, which CPA substitutes. The shared flow adds `auth_index`, and non-200 inner statuses throw.
 3. Return `{ windows, resets?, plan?, until? }` in Magpie's usage shape, e.g. `{ name: "5 hours", used: 25, span: 18000, resetsAt: "2026-11-04T00:00:00.000Z" }`, where `used` is the percentage used and `span` is in seconds. Throw when no valid reading exists. Optionally implement `passive(credential, now)`, which derives `{ windows, observedAt }` from credential data CPA already returned, without an upstream request, and returns `undefined` when no reliable data exists. Adapters without reset inventories can return `inventory: false` so complete passive signals skip the active read.
 4. Shared management authentication, the 15-second budget, size limits, rejection blocking, per-credential shared caching, single-flight reads, backoff and multi-credential `aside` labels apply automatically.
@@ -177,10 +177,16 @@ An unspecified selection reads all enabled supported credentials. A new adapter 
 
 ## Development and acknowledgment
 
+The source is TypeScript (`index.ts` entry point and modules under `src/`), using erasable syntax only with no build step: Magpie runs it directly with Bun, and local tests run directly on Node >= 22.18 (native type stripping) or Bun without installing dependencies.
+
 ```sh
-npm test
+npm test                  # Run the full suite on Node >= 22.18
+npm run test:bun          # Run the full suite under Bun
+npm run test:clock        # Node regression with clock shifted +400 days (override via CLOCK_SHIFT_DAYS)
+npm run test:bun:clock    # Bun regression with clock shifted +400 days
+npm ci && npm run typecheck  # Install devDependencies (typescript / @types/node) for type checking only
 ```
 
-Tests use fictional keys and local mocks; no real account is required. You can also run the suite under Bun with `npm run test:bun`, or verify date stability with the clock shifted forward 400 days (overrideable via `CLOCK_SHIFT_DAYS`) via `npm run test:clock` or `npm run test:bun:clock`. Isolated official-host integration is separate evidence and does not replace real CPA acceptance.
+Tests use fictional keys and local mocks; no real account is required, and runtime dependencies remain zero. Isolated official-host integration is separate evidence and does not replace real CPA acceptance.
 
 The MIT project [sub2api-magpie-plugin](https://github.com/FischelChern/sub2api-magpie-plugin) informed the Magpie integration approach. This plugin's runtime was implemented independently without copying its code. See [LICENSE](LICENSE) for the MIT license.
