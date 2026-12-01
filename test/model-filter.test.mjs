@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import plugin from "../index.ts";
 
 const baseURL = "https://cpa.example.invalid";
@@ -31,6 +33,58 @@ function mockModels(t, ids, { onFetch } = {}) {
   });
   t.after(() => mocked.mock.restore());
   return { calls, restore: () => mocked.mock.restore() };
+}
+
+function runAdversarialFilter(t, payload, hangTimeoutMs = 3_000) {
+  return new Promise((resolve, reject) => {
+    const helper = fileURLToPath(new URL("./model-filter-adversarial.mjs", import.meta.url));
+    const child = spawn(process.execPath, [helper, JSON.stringify(payload)], {
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let stdout = "";
+    let stderr = "";
+    let settled = false;
+    let timedOut = false;
+    let timer;
+    const cleanup = () => {
+      clearTimeout(timer);
+      if (child.exitCode === null && child.signalCode === null) {
+        try { child.kill("SIGKILL"); } catch {}
+      }
+    };
+    const finish = (err, value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (err) reject(err);
+      else resolve(value);
+    };
+    t.after(cleanup);
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    child.stdout.on("data", chunk => { stdout += chunk; });
+    child.stderr.on("data", chunk => { stderr += chunk; });
+    child.on("error", err => finish(err));
+    child.on("close", (code, signal) => {
+      if (timedOut) {
+        finish(new Error(`Adversarial modelFilter hung past ${hangTimeoutMs}ms watchdog (possible catastrophic backtracking)`));
+        return;
+      }
+      if (code !== 0) {
+        finish(new Error(`Adversarial modelFilter child failed (code=${code}, signal=${signal}): ${stderr}`));
+        return;
+      }
+      try {
+        finish(null, JSON.parse(stdout));
+      } catch (err) {
+        finish(err);
+      }
+    });
+    timer = setTimeout(() => {
+      timedOut = true;
+      try { child.kill("SIGKILL"); } catch {}
+    }, hangTimeoutMs);
+  });
 }
 
 test("modelFilter prompt validates length, control characters and empty exclusions, and omits empty metadata", async () => {
@@ -133,20 +187,17 @@ test("modelFilter supports include, exclude, exclusion precedence, case-insensit
   assert.deepEqual(await discover("claude-fable-*"), []);
 
   // Repeated wildcards against a backtracking-adversarial ID (C(80, 40) paths for naive
-  // regex/recursive matchers) complete deterministically without a wall-clock assertion.
+  // regex/recursive matchers). Run in a child process with a hang watchdog (not a speed
+  // benchmark) so a regression to synchronous backtracking is killed and fails in bounded time.
   const adversarial = "x" + "a".repeat(80);
   const matching = "a".repeat(80) + "xa";
-  const { restore } = mockModels(t, [adversarial, matching]);
-  try {
-    assert.deepEqual(
-      Object.keys(await (await plugin()).provider.models({}, {
-        auth: auth({ modelFilter: "*a".repeat(40) + "x*a" }),
-      })),
-      [matching],
-    );
-  } finally {
-    restore();
-  }
+  assert.deepEqual(
+    await runAdversarialFilter(t, {
+      catalog: [adversarial, matching],
+      modelFilter: "*a".repeat(40) + "x*a",
+    }),
+    [matching],
+  );
 });
 
 test("modelFilter stacks with per-account Fable exclusion and does not alter quota windows", async t => {

@@ -538,7 +538,7 @@ export function createUsage({
     return { entry };
   };
 
-  const usageFn = async (getAuth: GetAuthFn): Promise<UsageResult> => {
+  async function usage(getAuth: GetAuthFn): Promise<UsageResult> {
     try {
       const result = await readEntry(getAuth);
       if (result.empty) return {};
@@ -547,26 +547,24 @@ export function createUsage({
     } catch {
       return { error: "CPA usage unavailable; check management configuration", signIn: "kept" };
     }
-  };
+  }
 
   // Shared per-account Fable entitlement check for provider.models: reuses the exact same cache,
   // single-flight reads, backoff and 15s budget, bounded by FABLE_WAIT_MS and failing open on any uncertainty.
-  const usage: UsageHook = Object.assign(usageFn, {
-    fableExcluded: async (auth: PluginAuth | undefined, callerSignal?: AbortSignal): Promise<boolean> => {
-      if (callerSignal?.aborted || auth?.metadata?.usageMode === "passive-only") return false;
-      try {
-        const budget = timeout(FABLE_WAIT_MS);
-        const waitSignal = callerSignal ? AbortSignal.any([callerSignal, budget]) : budget;
-        const pending = readEntry(() => auth);
-        pending.catch(() => {});
-        const result = await within(pending, waitSignal);
-        const entry = result.entry;
-        return Boolean(entry && !entry.error && entry.fableExcluded === true);
-      } catch {
-        return false;
-      }
-    },
-  });
+  usage.fableExcluded = async (auth: PluginAuth | undefined, callerSignal?: AbortSignal): Promise<boolean> => {
+    if (callerSignal?.aborted || auth?.metadata?.usageMode === "passive-only") return false;
+    try {
+      const budget = timeout(FABLE_WAIT_MS);
+      const waitSignal = callerSignal ? AbortSignal.any([callerSignal, budget]) : budget;
+      const pending = readEntry(() => auth);
+      pending.catch(() => {});
+      const result = await within(pending, waitSignal);
+      const entry = result.entry;
+      return Boolean(entry && !entry.error && entry.fableExcluded === true);
+    } catch {
+      return false;
+    }
+  };
 
   return usage;
 }

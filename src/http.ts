@@ -26,10 +26,10 @@ export async function readJSON(response: Response, maxBytes: number): Promise<un
 }
 
 export class UsageError extends Error {
-  permanent: boolean;
-  stale: boolean;
-  upstreamStatus?: number;
-  retryAfter?: number;
+  declare permanent: boolean;
+  declare stale: boolean;
+  declare upstreamStatus?: number;
+  declare retryAfter?: number;
 
   constructor(
     message: string,
