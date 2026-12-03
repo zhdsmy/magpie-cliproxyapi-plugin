@@ -1,7 +1,9 @@
+import { createHash } from "node:crypto";
 import { claudeCredentialPlan, claudeSignalWindows, readClaudeUsage } from "./adapters/claude.ts";
 import { codexSignalWindows, readCodexUsage } from "./adapters/codex.ts";
 import {
   FABLE_WAIT_MS,
+  IDLE_TTL_MS,
   INVENTORY_TTL_MS,
   LIST_TTL_MS,
   MANAGEMENT_REJECTED_MESSAGE,
@@ -11,6 +13,7 @@ import {
   MAX_LIST_BYTES,
   OPTIONAL_INVENTORY_RESERVE_MS,
   READ_TTL_MS,
+  REFRESH_STAGGER_MAX_MS,
   STALE_MAX_AGE_MS,
   UPSTREAM_BACKOFF_MAX_MS,
   USAGE_BUDGET_MS,
@@ -46,6 +49,7 @@ interface CacheEntry {
   error?: string;
   fableExcluded?: boolean;
   updatedAt?: number;
+  expiresAt?: number;
   retryAt?: number;
   pending?: Promise<CacheEntry>;
 }
@@ -62,6 +66,7 @@ interface UpstreamCredentialState {
   retryAt: number;
   reading?: UsageReading;
   readAt?: number;
+  readTrafficCount?: number;
   error?: UsageError;
   pending?: Promise<UsageReading>;
 }
@@ -77,6 +82,26 @@ type CredentialOutcome =
 
 function isEnabledCredential(row: unknown): row is CPACredential {
   return isObject(row) && row.disabled === false;
+}
+
+function isNonNegativeInteger(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+function credentialTrafficCount(credential: CPACredential): number | undefined {
+  if (!isNonNegativeInteger(credential.success) || !isNonNegativeInteger(credential.failed)) return;
+  const total = credential.success + credential.failed;
+  return Number.isSafeInteger(total) ? total : undefined;
+}
+
+// Deterministic per-credential stagger subtracted from the 30-minute refresh intervals so
+// credentials on one CPA spread across 27–30 minutes without randomness.
+function credentialStagger(upstreamKey: string): number {
+  return createHash("sha256").update(upstreamKey).digest().readUInt32BE(0) % REFRESH_STAGGER_MAX_MS;
+}
+
+function hasExpiredWindow(windows: readonly UsageWindow[], now: number): boolean {
+  return windows.some(window => window.resetsAt !== undefined && !(Date.parse(window.resetsAt) > now));
 }
 
 function credentialLabel(credential: CPACredential): string {
@@ -194,7 +219,7 @@ export function createUsage({
       return { entry };
     }
     if (
-      (entry.value && entry.updatedAt !== undefined && now() - entry.updatedAt < READ_TTL_MS) ||
+      (entry.value && entry.expiresAt !== undefined && now() < entry.expiresAt) ||
       (entry.retryAt !== undefined && now() < entry.retryAt)
     ) {
       return { entry };
@@ -272,11 +297,14 @@ export function createUsage({
 
     // Upstream reads are cached per credential, so every selection naming it shares one reading,
     // one in-flight request and one backoff. CPA's passive signals supply the windows when they
-    // are recent; the reset inventory then needs a fresh read only every 30 minutes.
+    // are recent; idle credentials whose CPA traffic counters have not changed reuse the last
+    // reading for up to 30 minutes (staggered per credential across 27–30 minutes); the reset
+    // inventory and extra windows refresh on the same staggered 27–30 minute cadence.
     const credentialReading = async (
       credential: CPACredential,
       adapter: UsageAdapter,
       apiCall: ApiCallFn,
+      noteRefreshAt: (at: number) => void,
     ): Promise<UsageReading> => {
       const t = now();
       const passive = adapter.passive?.(credential, t);
@@ -298,45 +326,70 @@ export function createUsage({
         state = { memo: {}, failures: 0, retryAt: 0 };
         upstream.set(upstreamKey, state);
       }
+      const stagger = credentialStagger(upstreamKey);
+      const idleTtl = IDLE_TTL_MS - stagger;
+      const inventoryTtl = INVENTORY_TTL_MS - stagger;
+      const trafficCount = credentialTrafficCount(credential);
       const last = state.reading;
       const age = last && state.readAt !== undefined ? t - state.readAt : Infinity;
-      const inventoryAge = last && (last.inventoryAt !== undefined || state.readAt !== undefined)
-        ? t - (last.inventoryAt ?? state.readAt ?? 0)
-        : Infinity;
+      const inventoryBase = last ? (last.inventoryAt ?? state.readAt) : undefined;
+      const inventoryAge = inventoryBase !== undefined ? t - inventoryBase : Infinity;
+      const hasSide = Boolean(last?.inventory || last?.extraWindows?.length);
       // Passive signals carry only the 5-hour and 7-day pair, so the last read's other windows
       // (a model's own week, usage credits) stay beside them until the next read, dropping any
       // whose reset time has already passed.
       const liveExtra = (): UsageWindow[] =>
         (last?.extraWindows ?? []).filter(window => !window.resetsAt || Date.parse(window.resetsAt) > t);
+      const toOutput = (reading: UsageReading, at: number): UsageReading => ({
+        windows: reading.windows,
+        plan: reading.plan ?? credentialPlan,
+        until: liveUntil(reading.until, at),
+        resets: liveResets(reading.resets, at),
+        fableExcluded: Boolean(reading.fableExcluded),
+      });
       const fromPassive = (passiveReading: NonNullable<typeof passive>, confirmed = true): UsageReading => ({
         windows: [...passiveReading.windows, ...liveExtra()],
         plan: passiveReading.plan ?? last?.plan ?? credentialPlan,
         until: liveUntil(last?.until, t),
-        resets: inventoryAge < INVENTORY_TTL_MS ? liveResets(last?.resets, t) : undefined,
+        resets: inventoryAge < inventoryTtl ? liveResets(last?.resets, t) : undefined,
         fableExcluded: confirmed && Boolean(last?.fableExcluded),
       });
       if (last && state.readAt !== undefined && age < READ_TTL_MS) {
         return passive && passive.observedAt > state.readAt
           ? fromPassive(passive)
-          : {
-            windows: last.windows,
-            plan: last.plan ?? credentialPlan,
-            until: liveUntil(last.until, t),
-            resets: liveResets(last.resets, t),
-            fableExcluded: Boolean(last.fableExcluded),
-          };
+          : toOutput(last, t);
       }
-      // Even in plain mode (cedar_ember refused), re-read every 30 minutes while extra windows
-      // (such as Fable's week or "Not in plan") are present, and once a day when the profile is due.
+      // Even in plain mode (cedar_ember refused), re-read on the 30-minute cadence while extra
+      // windows (such as Fable's week or "Not in plan") are present, and once a day when the profile is due.
       const profileDue = credential.provider === "claude" &&
         typeof state.memo.profileDueAt === "number" && state.memo.profileDueAt <= t;
-      const staleSide = Boolean(last?.inventory || last?.extraWindows?.length) && inventoryAge >= INVENTORY_TTL_MS;
+      const staleSide = hasSide && inventoryAge >= inventoryTtl;
       if (passive && (passive.inventory === false || (last && !staleSide && !profileDue))) {
+        if (passive.inventory !== false && hasSide && inventoryBase !== undefined) {
+          noteRefreshAt(inventoryBase + inventoryTtl);
+        }
         return fromPassive(passive);
       }
       if (!state.pending && t < state.retryAt) {
         if (passive) return fromPassive(passive, false);
         throw state.error;
+      }
+      if (
+        !state.pending &&
+        last &&
+        state.readAt !== undefined &&
+        state.failures === 0 &&
+        trafficCount !== undefined &&
+        state.readTrafficCount !== undefined &&
+        trafficCount === state.readTrafficCount &&
+        age < idleTtl &&
+        !hasExpiredWindow(last.windows, t) &&
+        !profileDue &&
+        !staleSide
+      ) {
+        const sideDue = hasSide && inventoryBase !== undefined ? inventoryBase + inventoryTtl : Infinity;
+        noteRefreshAt(Math.min(state.readAt + idleTtl, sideDue));
+        return toOutput(last, t);
       }
       state.pending ??= (async () => {
         try {
@@ -344,8 +397,16 @@ export function createUsage({
             now: t,
             memo: state.memo,
             passive: passive && { ...passive, plan: passive.plan ?? last?.plan },
+            inventoryTtl,
           }));
-          Object.assign(state, { reading, readAt: now(), failures: 0, retryAt: 0, error: undefined });
+          Object.assign(state, {
+            reading,
+            readAt: now(),
+            readTrafficCount: trafficCount,
+            failures: 0,
+            retryAt: 0,
+            error: undefined,
+          });
           return reading;
         } catch (error) {
           state.failures++;
@@ -358,13 +419,7 @@ export function createUsage({
       })();
       try {
         const reading = await within(state.pending, signal);
-        return {
-          windows: reading.windows,
-          plan: reading.plan ?? credentialPlan,
-          until: liveUntil(reading.until, now()),
-          resets: liveResets(reading.resets, now()),
-          fableExcluded: Boolean(reading.fableExcluded),
-        };
+        return toOutput(reading, now());
       } catch (error) {
         if (isPermanentError(error)) throw error;
         if (passive) return fromPassive(passive, false);
@@ -434,6 +489,11 @@ export function createUsage({
           }
         }
 
+        let nextRefreshAt: number | undefined;
+        const noteRefreshAt = (at: number): void => {
+          if (nextRefreshAt === undefined || at < nextRefreshAt) nextRefreshAt = at;
+        };
+
         const read = async (credential: CPACredential): Promise<UsageReading> => {
           if (typeof credential.provider !== "string" || !Object.hasOwn(adapters, credential.provider)) {
             throw new UsageError("Quota is not supported for this provider yet", { stale: false });
@@ -468,7 +528,7 @@ export function createUsage({
             if (!isObject(payload) || typeof payload.body !== "string") throw new UsageError("Invalid CPA usage response");
             return parseJSON(payload.body);
           };
-          return credentialReading(credential, adapter, apiCall);
+          return credentialReading(credential, adapter, apiCall, noteRefreshAt);
         };
 
         const readings: CredentialOutcome[] = await Promise.all(matches.map(async (credential): Promise<CredentialOutcome> => {
@@ -526,7 +586,11 @@ export function createUsage({
         // Only exclude Fable when EVERY enabled credential on this CPA is covered and confirmed Pro without Fable.
         entry.fableExcluded = matches.length === rows.length &&
           readings.every((result, index) => matches[index].provider === "claude" && result.reading?.fableExcluded === true);
-        entry.updatedAt = now();
+        const completedAt = now();
+        entry.updatedAt = completedAt;
+        entry.expiresAt = nextRefreshAt !== undefined && nextRefreshAt < completedAt + READ_TTL_MS
+          ? Math.max(completedAt + 1, nextRefreshAt)
+          : completedAt + READ_TTL_MS;
         entry.error = undefined;
       } catch (error) {
         entry.error = error instanceof UsageError
@@ -535,7 +599,10 @@ export function createUsage({
             ? "CPA usage timed out; check management access"
             : "CPA usage unavailable; check management access";
         entry.fableExcluded = false;
-        if (error instanceof UsageError && (!error.stale || error.permanent)) entry.value = undefined;
+        if (error instanceof UsageError && (!error.stale || error.permanent)) {
+          entry.value = undefined;
+          entry.expiresAt = undefined;
+        }
         entry.retryAt = now() + READ_TTL_MS;
       } finally {
         entry.pending = undefined;

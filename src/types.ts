@@ -85,6 +85,8 @@ export interface CPACredential {
   quota?: unknown;
   organization_type?: unknown;
   rate_limit_tier?: unknown;
+  success?: unknown;
+  failed?: unknown;
   [key: string]: unknown;
 }
 
@@ -129,6 +131,7 @@ export interface AdapterReadContext {
   now: number;
   memo: AdapterMemo;
   passive?: PassiveReading;
+  inventoryTtl?: number;
 }
 
 export interface UsageAdapter {

@@ -6,9 +6,12 @@ export const CONNECTION_CHECK_TIMEOUT_MS = 5_000;
 export const FABLE_WAIT_MS = 5_000;
 
 export const READ_TTL_MS = 300_000;
+export const IDLE_TTL_MS = 1_800_000;
 export const STALE_MAX_AGE_MS = 900_000;
 export const LIST_TTL_MS = 15_000;
 export const INVENTORY_TTL_MS = 1_800_000;
+export const REFRESH_MIN_TTL_MS = 1_620_000;
+export const REFRESH_STAGGER_MAX_MS = IDLE_TTL_MS - REFRESH_MIN_TTL_MS;
 export const SIGNAL_MAX_AGE_MS = 300_000;
 export const SIGNAL_MAX_FUTURE_MS = 60_000;
 export const PROFILE_TTL_MS = 86_400_000;
@@ -28,13 +31,15 @@ export const CLAUDE_PROFILE_URL = "https://api.anthropic.com/api/oauth/profile";
 export const CLAUDE_USAGE_HEADER: Readonly<Record<string, string>> = {
   Authorization: "Bearer $TOKEN$",
   "anthropic-beta": "oauth-2025-04-20",
-  "User-Agent": "claude-cli/2.1.280 (external, cli)",
+  // CPA v8.1.12 defaultClaudeFingerprintUserAgent (internal/runtime/executor/helps/claude_device_profile.go:23)
+  "User-Agent": "claude-cli/2.1.321 (external, cli)",
   Accept: "application/json",
 };
 
 export const CODEX_USAGE_URL = "https://chatgpt.com/backend-api/wham/usage";
 export const CODEX_CREDITS_URL = "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits";
-export const CODEX_USER_AGENT = "codex-tui/0.149.1 (Mac OS 26.5.2; arm64) iTerm.app/3.6.11 (codex-tui; 0.149.1)";
+// CPA v8.1.12 Codex default User-Agent (internal/runtime/executor/codex_executor_request.go:32)
+export const CODEX_USER_AGENT = "codex-tui/0.154.0 (Mac OS 26.5.2; arm64) iTerm.app/3.6.11 (codex-tui; 0.154.0)";
 
 export const CLOAKED_FABLE_PREFIX = "claude-fable-5-dd-";
 export const MANAGEMENT_REJECTED_MESSAGE = "CPA management access rejected; check key and remote access";

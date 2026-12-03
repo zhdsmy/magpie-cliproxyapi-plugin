@@ -93,7 +93,7 @@ function codexResets(block: unknown, now: number): UsageResets | undefined {
 export async function readCodexUsage(
   apiCall: ApiCallFn,
   credential: CPACredential,
-  { now, memo, passive }: AdapterReadContext,
+  { now, memo, passive, inventoryTtl = INVENTORY_TTL_MS }: AdapterReadContext,
 ): Promise<UsageReading> {
   const header: Record<string, string> = {
     Authorization: "Bearer $TOKEN$",
@@ -109,7 +109,7 @@ export async function readCodexUsage(
     : await apiCall({ method: "GET", url: CODEX_USAGE_URL, header });
   const windows = passive?.windows ?? codexWindows(data, now);
   const inlineCredits = isObject(data) ? data.rate_limit_reset_credits : undefined;
-  const hasFreshInventory = typeof memo.inventoryAt === "number" && memo.inventoryAt + INVENTORY_TTL_MS > now;
+  const hasFreshInventory = typeof memo.inventoryAt === "number" && memo.inventoryAt + inventoryTtl > now;
   if (inlineCredits != null || !hasFreshInventory) {
     memo.inventoryAt = now;
     memo.resets = undefined;

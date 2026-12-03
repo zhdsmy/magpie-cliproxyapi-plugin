@@ -102,7 +102,7 @@ CPA 只把其看到的 `127.0.0.1` / `::1` 视为本机。通常需要 Magpie �
 - 张数为各 grant 的 `resets_left` 之和，跳过已到期的 grant；`type` 为 `session` / `weekly` 时分别标为五小时 / 周重置。不可用（`eligible: false`、暂停、需先触顶）的 grant 仍计入持有数，是否能用以 CPA 管理面板为准。
 - 与 CPA 管理面板一致，任一 grant 格式异常就整块不显示，避免把不完整清单当作完整数量；窗口不受影响。卡片 ID 和标签不会返回给宿主。
 - 上游对带查询的请求返回 400/403 时，改用不带查询的请求重读一次，只显示窗口。该凭据此后 24 小时直接发不带查询的请求，不再每次多发一次。其他状态不重试。
-- 资格由 Anthropic 服务端决定，可能与请求 UA（固定 `claude-cli/2.1.280`）有关；Anthropic 调整后可能需要更新插件。
+- 资格由 Anthropic 服务端决定，可能与请求 UA（固定 `claude-cli/2.1.321`）有关；Anthropic 调整后可能需要更新插件。
 
 ### Claude 套餐与按模型窗口
 
@@ -121,6 +121,7 @@ Anthropic 对 `oauth/usage` 限流很严。插件按以下方式减少请求：
 
 - **按上游凭据缓存与合并。** 读数按 CPA 凭据（`auth_index`）缓存 300 秒。留空、填名称、填 `auth_index` 而选中同一凭据的多个 Magpie 账号，共用一份读数、同一个进行中的请求和同一个退避。同一 CPA 下同时刷新的账号在 15 秒内共用一次 `/credentials` 列表。
 - **优先用 CPA 已有的数据。** CPA 把每次真实推理响应的 `anthropic-ratelimit-unified-*` 头记在该凭据的 `quota.signals` 中，插件本来就读取的 `/credentials` 会返回它。若记录不超过 5 分钟，且 `5h` 和 `7d` 的用量与重置时间齐全、未过期，插件直接用它显示窗口，不请求 Anthropic。此时重置卡清单每 30 分钟才重读一次，期间已到期的卡在显示时剔除；在 CPA 管理面板使用重置卡后，张数最多滞后 30 分钟。即便没有重置卡或额外窗口，每天套餐到期时仍会触发一次主动读取。CPA 版本不返回该字段，或凭据近期没有推理时，按原方式读取。此路径按 CPA 源码实现，目前只经过 mock 测试。
+- **闲置凭据降频与错开刷新。** 在 `Auto` 模式下（Claude 和 Codex 均适用），若凭据自上次主动读数以来 CPA `/credentials` 中的请求计数（`success + failed`）未变化、没有窗口已过重置时间、且未到每日 profile 或 30 分钟附加窗口/重置卡刷新时间，插件会沿用上次读数最多 30 分钟，不再每 5 分钟请求上游；每个凭据的 30 分钟沿用与刷新间隔按管理范围与 `auth_index` 的稳定哈希错开在 27–30 分钟之间，避免多账号同时请求。一旦计数变化（含 CPA 重启归零）或旧版 CPA 未提供计数，仍按原逻辑实时刷新。代价是 CPA 以外的用量（比如直接使用 Claude Code 或 claude.ai）在凭据闲置期间最多晚 30 分钟才显示。
 - **遵守上游限流。** 内层 429 带 `Retry-After` 时按其等待；连续失败的退避从 300 秒起翻倍，最长 1 小时。退避期间不请求 Anthropic；有近期 CPA 记录时仍用它显示窗口。
 - **仅被动信号模式（`Passive only`）。** 登录时将 `Quota query mode` 选为 `Passive only` 后，插件从额度查询、Fable 检查和模型发现任一路径都不再发送 `/requests/api-call` 上游请求；CPA 管理接口自身的读取（`/credentials`、`/credentials/models`、`/routing/model-definitions/*`）照常进行。仅展示 CPA 凭据中已有的近期被动信号窗口（Codex 如有 `x-codex-plan-type` 被动头也会保留；Claude 套餐在 CPA ≥ v8.1.12 的 `/credentials` 提供 `organization_type` / `rate_limit_tier` 字段时显示，旧凭据随 CPA 升级后需至少刷新一次凭据才会带上这两个字段）；只能从上游获取的信息（试用期 `until`、按模型周窗口、`Usage credits`、重置卡及 Fable「Not in plan」，以及未提供上述字段时的 Claude 套餐）仍不显示，且按账号 Fable 过滤始终放行。某凭据缺少近期被动信号时仍按既有规则报错或显示不可用文本行，绝不填 `0%`；重新登录切换模式后不复用另一模式的缓存读数。
 
@@ -136,7 +137,7 @@ CPA 对同一来源 IP 的管理鉴权失败累计 5 次会封禁 30 分钟，�
 
 - 插件不增加推理重试。Magpie 宿主会对普通 429 重试同一 CPA 账号，隔离实测约 **8 次、37 秒**，实际策略随宿主版本和响应而变。
 - Magpie 0.1.2738 发往 CPA 的业务 UA 为 `magpie/0.1.2738`。此插件被宿主视为账号，正式命令 `magpie provider set cpa user-agent=agent` 会被拒绝，GUI 也不提供该选项；本版本没有已验证的客户端 UA 透传方式。CPA 会将其视为非 Claude Code 客户端，可能按凭据的 cloak 配置改写请求。如需透传行为，应按 CPA 文档显式配置该凭据的 cloak 模式并验证；插件不自动调整，也不伪造 Claude CLI UA。
-- 管理 api-call 内的 Claude OAuth usage 请求使用固定 UA `claude-cli/2.1.280 (external, cli)` 及 beta 头；Anthropic 调整要求时可能需要更新插件。
+- 管理 api-call 内的 Claude OAuth usage 请求使用固定 UA `claude-cli/2.1.321 (external, cli)` 及 beta 头；Anthropic 调整要求时可能需要更新插件。
 - Magpie 额度卡片有约一分钟缓存；即时重复读取可能不调用插件，GUI 卡片的刷新按钮可强制重新读取。
 - Magpie 会把良好额度落盘，在某些临时错误时继续回显并标记 `asOf`，重启后也可能保留。**插件的 900 秒上限不约束宿主这层旧值保留**，请留意读数时间。
 - 额度适配器支持 Claude 和 Codex；Claude 支持 `limits` 中的 `weekly_scoped` 按模型周窗口（不解析旧版 `seven_day_opus`/`seven_day_sonnet` 字段），且默认不把单凭据额度当作整个池的额度。
@@ -191,5 +192,7 @@ npm ci && npm run typecheck  # 仅类型检查需要安装开发依赖（typescr
 ```
 
 测试使用虚构 key 和本机 mock，不需要真实账号；运行时依赖始终为 0。官方宿主联调另有隔离证据，不能代替真实 CPA 验收。
+
+发布前核对 User-Agent 与 CPA 最新发布的默认值一致。
 
 参考了 MIT 项目 [sub2api-magpie-plugin](https://github.com/FischelChern/sub2api-magpie-plugin) 的 Magpie 接入方式；本项目运行时代码独立实现，未复制其代码段。MIT 许可证见 [LICENSE](LICENSE)。

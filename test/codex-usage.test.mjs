@@ -49,7 +49,7 @@ test("Codex uses wham via shared api-call, the management-center UA and optional
     const body = JSON.parse(h.calls[1].init.body);
     assert.deepEqual(body, { auth_index: codex.auth_index, method: "GET", url: "https://chatgpt.com/backend-api/wham/usage",
       header: { Authorization: "Bearer $TOKEN$", "Content-Type": "application/json",
-        "User-Agent": "codex-tui/0.149.1 (Mac OS 26.5.2; arm64) iTerm.app/3.6.11 (codex-tui; 0.149.1)",
+        "User-Agent": "codex-tui/0.154.0 (Mac OS 26.5.2; arm64) iTerm.app/3.6.11 (codex-tui; 0.154.0)",
         ...(id_token === codex.id_token ? { "Chatgpt-Account-Id": "fictional-workspace" } : {}) } });
     assert.equal(h.calls[0].init.signal, h.calls[1].init.signal);
     assert.equal(h.calls[1].init.redirect, "error");

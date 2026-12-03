@@ -72,7 +72,7 @@ export async function createMockCPA(port = 0, options = {}) {
           return json(200, { status_code: 200, body: JSON.stringify(data) });
         }
         const expected = { Authorization: "Bearer $TOKEN$", "anthropic-beta": "oauth-2025-04-20",
-          "User-Agent": "claude-cli/2.1.280 (external, cli)", Accept: "application/json" };
+          "User-Agent": "claude-cli/2.1.321 (external, cli)", Accept: "application/json" };
         const knownIndexes = state.files ? state.files.map(file => file.auth_index) : ["index-one", "index-two"];
         const isUsage = body.url === "https://api.anthropic.com/api/oauth/usage?cedar_ember=1" ||
           body.url === "https://api.anthropic.com/api/oauth/usage";
