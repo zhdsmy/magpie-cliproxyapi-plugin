@@ -1,4 +1,4 @@
-import { claudeSignalWindows, readClaudeUsage } from "./adapters/claude.ts";
+import { claudeCredentialPlan, claudeSignalWindows, readClaudeUsage } from "./adapters/claude.ts";
 import { codexSignalWindows, readCodexUsage } from "./adapters/codex.ts";
 import {
   FABLE_WAIT_MS,
@@ -92,9 +92,10 @@ function credentialLabel(credential: CPACredential): string {
 // Quota adapters keyed by CPA's `files[].provider`. read(apiCall, credential, { now, memo }) returns
 // { windows, resets?, plan?, inventory? } where apiCall sends one inner request through CPA's management
 // api-call and memo persists per credential; passive(credential, now) may return { windows,
-// observedAt, plan?, inventory? } from CPA data; inventory: false needs no active inventory read.
+// observedAt, plan?, inventory? } from CPA data; plan(credential) may return a display-only fallback
+// plan from live CPA credential fields; inventory: false needs no active inventory read.
 const usageAdapters: UsageAdapterMap = {
-  claude: { read: readClaudeUsage, passive: claudeSignalWindows },
+  claude: { read: readClaudeUsage, passive: claudeSignalWindows, plan: claudeCredentialPlan },
   codex: { read: readCodexUsage, passive: codexSignalWindows },
 };
 
@@ -155,6 +156,11 @@ export function createUsage({
   const lists = new Map<string, CredentialListCache>(); // per management scope: one credential list shared for 15s
   const upstream = new Map<string, UpstreamCredentialState>(); // per CPA credential: upstream readings shared by every selection
   const activeReads = new Map<string, Set<Promise<void>>>(); // per management scope: at most two upstream credential reads
+
+  const adapterPlan = (credential: CPACredential): string | undefined =>
+    typeof credential.provider === "string" && Object.hasOwn(adapters, credential.provider)
+      ? adapters[credential.provider].plan?.(credential)
+      : undefined;
 
   const render = (entry: CacheEntry): UsageResult =>
     entry.value && (!entry.error || (entry.updatedAt !== undefined && now() - entry.updatedAt <= STALE_MAX_AGE_MS))
@@ -274,11 +280,13 @@ export function createUsage({
     ): Promise<UsageReading> => {
       const t = now();
       const passive = adapter.passive?.(credential, t);
+      const credentialPlan = adapter.plan?.(credential);
       if (passiveOnly) {
         if (passive) {
+          const plan = passive.plan ?? credentialPlan;
           return {
             windows: passive.windows,
-            ...(passive.plan ? { plan: passive.plan } : {}),
+            ...(plan ? { plan } : {}),
             fableExcluded: false,
           };
         }
@@ -302,7 +310,7 @@ export function createUsage({
         (last?.extraWindows ?? []).filter(window => !window.resetsAt || Date.parse(window.resetsAt) > t);
       const fromPassive = (passiveReading: NonNullable<typeof passive>, confirmed = true): UsageReading => ({
         windows: [...passiveReading.windows, ...liveExtra()],
-        plan: passiveReading.plan ?? last?.plan,
+        plan: passiveReading.plan ?? last?.plan ?? credentialPlan,
         until: liveUntil(last?.until, t),
         resets: inventoryAge < INVENTORY_TTL_MS ? liveResets(last?.resets, t) : undefined,
         fableExcluded: confirmed && Boolean(last?.fableExcluded),
@@ -312,7 +320,7 @@ export function createUsage({
           ? fromPassive(passive)
           : {
             windows: last.windows,
-            plan: last.plan,
+            plan: last.plan ?? credentialPlan,
             until: liveUntil(last.until, t),
             resets: liveResets(last.resets, t),
             fableExcluded: Boolean(last.fableExcluded),
@@ -352,7 +360,7 @@ export function createUsage({
         const reading = await within(state.pending, signal);
         return {
           windows: reading.windows,
-          plan: reading.plan,
+          plan: reading.plan ?? credentialPlan,
           until: liveUntil(reading.until, now()),
           resets: liveResets(reading.resets, now()),
           fableExcluded: Boolean(reading.fableExcluded),
@@ -510,7 +518,7 @@ export function createUsage({
             const cached = passiveOnly ? undefined : upstream.get(JSON.stringify([scope, matches[index].auth_index]));
             return {
               provider: matches[index].provider,
-              plan: reading?.plan ?? cached?.reading?.plan ?? cached?.memo?.plan,
+              plan: reading?.plan ?? cached?.reading?.plan ?? cached?.memo?.plan ?? adapterPlan(matches[index]),
             };
           }));
           if (plan) entry.value.plan = plan;

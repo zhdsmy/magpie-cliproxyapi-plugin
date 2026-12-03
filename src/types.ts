@@ -83,6 +83,8 @@ export interface CPACredential {
   label?: unknown;
   id_token?: unknown;
   quota?: unknown;
+  organization_type?: unknown;
+  rate_limit_tier?: unknown;
   [key: string]: unknown;
 }
 
@@ -132,6 +134,7 @@ export interface AdapterReadContext {
 export interface UsageAdapter {
   read(apiCall: ApiCallFn, credential: CPACredential, context: AdapterReadContext): Promise<UsageReading>;
   passive?(credential: CPACredential, now: number): PassiveReading | undefined;
+  plan?(credential: CPACredential): string | undefined;
 }
 
 export type UsageAdapterMap = Record<string, UsageAdapter>;

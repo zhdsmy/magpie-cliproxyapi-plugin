@@ -64,18 +64,27 @@ function usageWindows(data: unknown): UsageWindow[] {
 }
 
 // Plan names follow Claude's current naming (and T3 Code's): the former Max 5x is "Max" and the
-// former Max 20x is "Ultra". Only organization_type and rate_limit_tier are read from the profile;
-// unknown values give no plan rather than passing Anthropic's raw strings on.
+// former Max 20x is "Ultra". Only organization_type and rate_limit_tier are read (from the OAuth
+// profile or CPA >= v8.1.12's top-level credential fields); unknown values give no plan rather
+// than passing Anthropic's raw strings on.
+function mapClaudePlan(organizationType: unknown, rateLimitTier: unknown): string | undefined {
+  if (organizationType === "claude_pro") return "Pro";
+  if (organizationType === "claude_max") {
+    return typeof rateLimitTier === "string" && rateLimitTier.includes("20x") ? "Ultra" : "Max";
+  }
+  if (organizationType === "claude_team") return "Team";
+  if (organizationType === "claude_enterprise") return "Enterprise";
+  return undefined;
+}
+
 function claudePlan(profile: unknown): string | undefined {
   const org = isObject(profile) && isObject(profile.organization) ? profile.organization : undefined;
-  const type = org?.organization_type;
-  if (type === "claude_pro") return "Pro";
-  if (type === "claude_max") {
-    return typeof org?.rate_limit_tier === "string" && org.rate_limit_tier.includes("20x") ? "Ultra" : "Max";
-  }
-  if (type === "claude_team") return "Team";
-  if (type === "claude_enterprise") return "Enterprise";
-  return undefined;
+  return mapClaudePlan(org?.organization_type, org?.rate_limit_tier);
+}
+
+export function claudeCredentialPlan(credential: CPACredential): string | undefined {
+  if (credential.provider !== "claude") return undefined;
+  return mapClaudePlan(credential.organization_type, credential.rate_limit_tier);
 }
 
 export function isFableModel(id: unknown): boolean {
