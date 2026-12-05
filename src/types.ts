@@ -87,6 +87,9 @@ export interface CPACredential {
   rate_limit_tier?: unknown;
   success?: unknown;
   failed?: unknown;
+  requires_sign_in?: unknown;
+  adopted_at?: unknown;
+  access_token_expires_at?: unknown;
   [key: string]: unknown;
 }
 

@@ -6,6 +6,7 @@ export const CONNECTION_CHECK_TIMEOUT_MS = 5_000;
 export const FABLE_WAIT_MS = 5_000;
 
 export const READ_TTL_MS = 300_000;
+export const SIGN_IN_RECHECK_MS = 60_000;
 export const IDLE_TTL_MS = 1_800_000;
 export const STALE_MAX_AGE_MS = 900_000;
 export const LIST_TTL_MS = 15_000;
@@ -43,6 +44,7 @@ export const CODEX_USER_AGENT = "codex-tui/0.154.0 (Mac OS 26.5.2; arm64) iTerm.
 
 export const CLOAKED_FABLE_PREFIX = "claude-fable-5-dd-";
 export const MANAGEMENT_REJECTED_MESSAGE = "CPA management access rejected; check key and remote access";
+export const UPSTREAM_REJECTED_MESSAGE = "CPA upstream credential rejected; refresh it in CPA";
 
 export const MAX_DATE_MS = 8.64e15;
 export const MAX_DATE_SECONDS = 8.64e12;

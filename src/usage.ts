@@ -14,13 +14,16 @@ import {
   OPTIONAL_INVENTORY_RESERVE_MS,
   READ_TTL_MS,
   REFRESH_STAGGER_MAX_MS,
+  SIGN_IN_RECHECK_MS,
   STALE_MAX_AGE_MS,
   UPSTREAM_BACKOFF_MAX_MS,
+  UPSTREAM_REJECTED_MESSAGE,
   USAGE_BUDGET_MS,
 } from "./constants.ts";
 import {
   UsageError,
   getRetryAfter,
+  getUpstreamStatus,
   isObject,
   isPermanentError,
   parseJSON,
@@ -67,6 +70,7 @@ interface UpstreamCredentialState {
   reading?: UsageReading;
   readAt?: number;
   readTrafficCount?: number;
+  readVersion?: string;
   error?: UsageError;
   pending?: Promise<UsageReading>;
 }
@@ -92,6 +96,30 @@ function credentialTrafficCount(credential: CPACredential): number | undefined {
   if (!isNonNegativeInteger(credential.success) || !isNonNegativeInteger(credential.failed)) return;
   const total = credential.success + credential.failed;
   return Number.isSafeInteger(total) ? total : undefined;
+}
+
+function isSignInRequired(credential: CPACredential, now: number): boolean {
+  if (credential.requires_sign_in !== true) return false;
+  const expiresAt = typeof credential.access_token_expires_at === "string"
+    ? Date.parse(credential.access_token_expires_at)
+    : NaN;
+  return !(expiresAt > now);
+}
+
+function credentialVersion(credential: CPACredential): string | undefined {
+  const requiresSignIn = typeof credential.requires_sign_in === "boolean" ? credential.requires_sign_in : undefined;
+  const adoptedAt = typeof credential.adopted_at === "string" ? credential.adopted_at : undefined;
+  const accessTokenExpiresAt = typeof credential.access_token_expires_at === "string"
+    ? credential.access_token_expires_at
+    : undefined;
+  if (requiresSignIn === undefined && adoptedAt === undefined && accessTokenExpiresAt === undefined) return;
+  return JSON.stringify([requiresSignIn ?? null, adoptedAt ?? null, accessTokenExpiresAt ?? null]);
+}
+
+function clampRefreshAt(at: number, target: number | undefined): number {
+  return target !== undefined && target < at + READ_TTL_MS
+    ? Math.max(at + 1, target)
+    : at + READ_TTL_MS;
 }
 
 // Deterministic per-credential stagger subtracted from the 30-minute refresh intervals so
@@ -320,11 +348,27 @@ export function createUsage({
         }
         throw new UsageError("No recent passive quota signals from CPA", { stale: false });
       }
+      if (isSignInRequired(credential, t)) {
+        noteRefreshAt(t + SIGN_IN_RECHECK_MS);
+        throw new UsageError(UPSTREAM_REJECTED_MESSAGE);
+      }
       const upstreamKey = JSON.stringify([scope, credential.auth_index]);
       let state = upstream.get(upstreamKey);
       if (!state) {
         state = { memo: {}, failures: 0, retryAt: 0 };
         upstream.set(upstreamKey, state);
+      }
+      const version = credentialVersion(credential);
+      const forceRead = !state.pending &&
+        t < state.retryAt &&
+        getUpstreamStatus(state.error) === 401 &&
+        version !== undefined &&
+        state.readVersion !== undefined &&
+        version !== state.readVersion;
+      if (forceRead) {
+        state.failures = 0;
+        state.retryAt = 0;
+        state.error = undefined;
       }
       const stagger = credentialStagger(upstreamKey);
       const idleTtl = IDLE_TTL_MS - stagger;
@@ -354,7 +398,7 @@ export function createUsage({
         resets: inventoryAge < inventoryTtl ? liveResets(last?.resets, t) : undefined,
         fableExcluded: confirmed && Boolean(last?.fableExcluded),
       });
-      if (last && state.readAt !== undefined && age < READ_TTL_MS) {
+      if (!forceRead && last && state.readAt !== undefined && age < READ_TTL_MS) {
         return passive && passive.observedAt > state.readAt
           ? fromPassive(passive)
           : toOutput(last, t);
@@ -364,7 +408,7 @@ export function createUsage({
       const profileDue = credential.provider === "claude" &&
         typeof state.memo.profileDueAt === "number" && state.memo.profileDueAt <= t;
       const staleSide = hasSide && inventoryAge >= inventoryTtl;
-      if (passive && (passive.inventory === false || (last && !staleSide && !profileDue))) {
+      if (!forceRead && passive && (passive.inventory === false || (last && !staleSide && !profileDue))) {
         if (passive.inventory !== false && hasSide && inventoryBase !== undefined) {
           noteRefreshAt(inventoryBase + inventoryTtl);
         }
@@ -372,9 +416,11 @@ export function createUsage({
       }
       if (!state.pending && t < state.retryAt) {
         if (passive) return fromPassive(passive, false);
+        noteRefreshAt(state.retryAt);
         throw state.error;
       }
       if (
+        !forceRead &&
         !state.pending &&
         last &&
         state.readAt !== undefined &&
@@ -403,6 +449,7 @@ export function createUsage({
             reading,
             readAt: now(),
             readTrafficCount: trafficCount,
+            readVersion: version,
             failures: 0,
             retryAt: 0,
             error: undefined,
@@ -412,6 +459,7 @@ export function createUsage({
           state.failures++;
           state.error = error instanceof UsageError ? error : new UsageError("CPA upstream usage request failed; retry later");
           state.retryAt = now() + upstreamDelay(error, state.failures);
+          state.readVersion = version;
           throw error;
         } finally {
           state.pending = undefined;
@@ -423,11 +471,16 @@ export function createUsage({
       } catch (error) {
         if (isPermanentError(error)) throw error;
         if (passive) return fromPassive(passive, false);
+        if (state.retryAt > now()) noteRefreshAt(state.retryAt);
         throw error;
       }
     };
 
     entry.pending = (async () => {
+      let nextRefreshAt: number | undefined;
+      const noteRefreshAt = (at: number): void => {
+        if (nextRefreshAt === undefined || at < nextRefreshAt) nextRefreshAt = at;
+      };
       try {
         const files = await credentialList();
         const rows = files.filter(isEnabledCredential);
@@ -489,11 +542,6 @@ export function createUsage({
           }
         }
 
-        let nextRefreshAt: number | undefined;
-        const noteRefreshAt = (at: number): void => {
-          if (nextRefreshAt === undefined || at < nextRefreshAt) nextRefreshAt = at;
-        };
-
         const read = async (credential: CPACredential): Promise<UsageReading> => {
           if (typeof credential.provider !== "string" || !Object.hasOwn(adapters, credential.provider)) {
             throw new UsageError("Quota is not supported for this provider yet", { stale: false });
@@ -516,7 +564,7 @@ export function createUsage({
             if (status !== 200) {
               const error = new UsageError(
                 status === 401
-                  ? "CPA upstream credential rejected; refresh it in CPA"
+                  ? UPSTREAM_REJECTED_MESSAGE
                   : status === 429
                     ? "CPA upstream usage request rate-limited; retry later"
                     : "CPA upstream usage request failed; retry later",
@@ -588,9 +636,8 @@ export function createUsage({
           readings.every((result, index) => matches[index].provider === "claude" && result.reading?.fableExcluded === true);
         const completedAt = now();
         entry.updatedAt = completedAt;
-        entry.expiresAt = nextRefreshAt !== undefined && nextRefreshAt < completedAt + READ_TTL_MS
-          ? Math.max(completedAt + 1, nextRefreshAt)
-          : completedAt + READ_TTL_MS;
+        entry.expiresAt = clampRefreshAt(completedAt, nextRefreshAt);
+        entry.retryAt = undefined;
         entry.error = undefined;
       } catch (error) {
         entry.error = error instanceof UsageError
@@ -603,7 +650,7 @@ export function createUsage({
           entry.value = undefined;
           entry.expiresAt = undefined;
         }
-        entry.retryAt = now() + READ_TTL_MS;
+        entry.retryAt = clampRefreshAt(now(), isPermanentError(error) ? undefined : nextRefreshAt);
       } finally {
         entry.pending = undefined;
       }
